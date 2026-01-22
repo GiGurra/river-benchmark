@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +18,29 @@ import (
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
+
+// Shared test infrastructure
+var (
+	testPool      *pgxpool.Pool
+	testContainer *postgres.PostgresContainer
+)
+
+func TestMain(m *testing.M) {
+	ctx := context.Background()
+
+	var err error
+	testContainer, testPool, err = setupPostgres(ctx)
+	if err != nil {
+		log.Fatalf("failed to setup postgres: %v", err)
+	}
+
+	code := m.Run()
+
+	testPool.Close()
+	testContainer.Terminate(ctx)
+
+	os.Exit(code)
+}
 
 // BenchmarkJobArgs is a simple job that does minimal work
 type BenchmarkJobArgs struct {
@@ -91,23 +116,26 @@ func setupPostgres(ctx context.Context) (*postgres.PostgresContainer, *pgxpool.P
 	return container, pool, nil
 }
 
+// cleanupJobs removes all jobs between benchmark runs
+func cleanupJobs(ctx context.Context) error {
+	_, err := testPool.Exec(ctx, "TRUNCATE river_job, river_leader")
+	return err
+}
+
 // BenchmarkRiverInsert benchmarks job insertion throughput
 func BenchmarkRiverInsert(b *testing.B) {
 	ctx := context.Background()
 
-	container, pool, err := setupPostgres(ctx)
-	if err != nil {
-		b.Fatalf("failed to setup postgres: %v", err)
+	if err := cleanupJobs(ctx); err != nil {
+		b.Fatalf("failed to cleanup: %v", err)
 	}
-	defer container.Terminate(ctx)
-	defer pool.Close()
 
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &BenchmarkWorker{done: make(chan struct{}), target: int64(b.N)})
 
-	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
+	client, err := river.NewClient(riverpgxv5.New(testPool), &river.Config{
 		Queues: map[string]river.QueueConfig{
-			river.QueueDefault: {MaxWorkers: 0}, // No workers, just insert
+			river.QueueDefault: {MaxWorkers: 1}, // Minimal workers, focus on insert
 		},
 		Workers: workers,
 	})
@@ -136,19 +164,16 @@ func BenchmarkRiverInsert(b *testing.B) {
 func BenchmarkRiverInsertBatch(b *testing.B) {
 	ctx := context.Background()
 
-	container, pool, err := setupPostgres(ctx)
-	if err != nil {
-		b.Fatalf("failed to setup postgres: %v", err)
+	if err := cleanupJobs(ctx); err != nil {
+		b.Fatalf("failed to cleanup: %v", err)
 	}
-	defer container.Terminate(ctx)
-	defer pool.Close()
 
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &BenchmarkWorker{done: make(chan struct{}), target: int64(b.N)})
 
-	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
+	client, err := river.NewClient(riverpgxv5.New(testPool), &river.Config{
 		Queues: map[string]river.QueueConfig{
-			river.QueueDefault: {MaxWorkers: 0},
+			river.QueueDefault: {MaxWorkers: 1}, // Minimal workers, focus on insert
 		},
 		Workers: workers,
 	})
@@ -186,12 +211,9 @@ func BenchmarkRiverE2E(b *testing.B) {
 		b.Run(fmt.Sprintf("workers=%d", workerCount), func(b *testing.B) {
 			ctx := context.Background()
 
-			container, pool, err := setupPostgres(ctx)
-			if err != nil {
-				b.Fatalf("failed to setup postgres: %v", err)
+			if err := cleanupJobs(ctx); err != nil {
+				b.Fatalf("failed to cleanup: %v", err)
 			}
-			defer container.Terminate(ctx)
-			defer pool.Close()
 
 			worker := &BenchmarkWorker{
 				done:   make(chan struct{}),
@@ -201,37 +223,27 @@ func BenchmarkRiverE2E(b *testing.B) {
 			workers := river.NewWorkers()
 			river.AddWorker(workers, worker)
 
-			client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
+			client, err := river.NewClient(riverpgxv5.New(testPool), &river.Config{
 				Queues: map[string]river.QueueConfig{
 					river.QueueDefault: {MaxWorkers: workerCount},
 				},
-				Workers: workers,
+				Workers:       workers,
+				FetchCooldown: 1 * time.Millisecond,
 			})
 			if err != nil {
 				b.Fatalf("failed to create river client: %v", err)
 			}
 
-			// Insert all jobs first
-			batchSize := 1000
-			for i := 0; i < b.N; i += batchSize {
-				count := min(batchSize, b.N-i)
-				params := make([]river.InsertManyParams, count)
-				for j := 0; j < count; j++ {
-					params[j] = river.InsertManyParams{Args: BenchmarkJobArgs{ID: i + j}}
-				}
-				_, err := client.Insert(ctx, BenchmarkJobArgs{ID: i}, nil)
-				if err != nil {
-					// Use InsertMany for efficiency
-					_, err = client.InsertMany(ctx, params)
-					if err != nil {
-						b.Fatalf("failed to insert jobs: %v", err)
-					}
-				}
+			// Start client first so NOTIFY works
+			if err := client.Start(ctx); err != nil {
+				b.Fatalf("failed to start client: %v", err)
 			}
+			defer client.Stop(ctx)
 
-			// Re-insert properly with batch
-			// Clear and reinsert
-			pool.Exec(ctx, "DELETE FROM river_job")
+			b.ResetTimer()
+
+			// Insert all jobs while client is listening
+			batchSize := 1000
 			for i := 0; i < b.N; i += batchSize {
 				count := min(batchSize, b.N-i)
 				params := make([]river.InsertManyParams, count)
@@ -244,13 +256,7 @@ func BenchmarkRiverE2E(b *testing.B) {
 				}
 			}
 
-			b.ResetTimer()
-
-			// Start client and measure time to process all jobs
-			if err := client.Start(ctx); err != nil {
-				b.Fatalf("failed to start client: %v", err)
-			}
-
+			// Wait for all jobs to be processed
 			select {
 			case <-worker.done:
 			case <-time.After(5 * time.Minute):
@@ -258,11 +264,86 @@ func BenchmarkRiverE2E(b *testing.B) {
 			}
 
 			b.StopTimer()
-			client.Stop(ctx)
 
 			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "jobs/sec")
 		})
 	}
+}
+
+// BenchmarkRiverSteadyState benchmarks steady-state throughput with matched load
+// Sends exactly workerCount jobs, waits for completion, repeats
+func BenchmarkRiverSteadyState(b *testing.B) {
+	for _, workerCount := range []int{10, 50, 100} {
+		b.Run(fmt.Sprintf("workers=%d", workerCount), func(b *testing.B) {
+			ctx := context.Background()
+
+			if err := cleanupJobs(ctx); err != nil {
+				b.Fatalf("failed to cleanup: %v", err)
+			}
+
+			var processed atomic.Int64
+
+			worker := &CountingWorker{processed: &processed}
+			workers := river.NewWorkers()
+			river.AddWorker(workers, worker)
+
+			client, err := river.NewClient(riverpgxv5.New(testPool), &river.Config{
+				Queues: map[string]river.QueueConfig{
+					river.QueueDefault: {MaxWorkers: workerCount},
+				},
+				Workers:           workers,
+				FetchCooldown: 1 * time.Millisecond,
+			})
+			if err != nil {
+				b.Fatalf("failed to create river client: %v", err)
+			}
+
+			if err := client.Start(ctx); err != nil {
+				b.Fatalf("failed to start client: %v", err)
+			}
+			defer client.Stop(ctx)
+
+			b.ResetTimer()
+
+			for i := 0; i < b.N; i++ {
+				targetCount := int64((i + 1) * workerCount)
+
+				// Insert exactly workerCount jobs
+				params := make([]river.InsertManyParams, workerCount)
+				for j := 0; j < workerCount; j++ {
+					params[j] = river.InsertManyParams{Args: BenchmarkJobArgs{ID: i*workerCount + j}}
+				}
+
+				_, err := client.InsertMany(ctx, params)
+				if err != nil {
+					b.Fatalf("failed to insert batch: %v", err)
+				}
+
+				// Wait for this batch to complete
+				deadline := time.Now().Add(30 * time.Second)
+				for processed.Load() < targetCount {
+					if time.Now().After(deadline) {
+						b.Fatalf("timeout waiting for batch %d (processed=%d, target=%d)", i, processed.Load(), targetCount)
+					}
+					time.Sleep(100 * time.Microsecond)
+				}
+			}
+
+			b.StopTimer()
+			b.ReportMetric(float64(b.N*workerCount)/b.Elapsed().Seconds(), "jobs/sec")
+		})
+	}
+}
+
+// CountingWorker just increments a counter
+type CountingWorker struct {
+	river.WorkerDefaults[BenchmarkJobArgs]
+	processed *atomic.Int64
+}
+
+func (w *CountingWorker) Work(ctx context.Context, job *river.Job[BenchmarkJobArgs]) error {
+	w.processed.Add(1)
+	return nil
 }
 
 // BenchmarkRiverConcurrentInsert benchmarks concurrent job insertion
@@ -271,19 +352,16 @@ func BenchmarkRiverConcurrentInsert(b *testing.B) {
 		b.Run(fmt.Sprintf("goroutines=%d", goroutines), func(b *testing.B) {
 			ctx := context.Background()
 
-			container, pool, err := setupPostgres(ctx)
-			if err != nil {
-				b.Fatalf("failed to setup postgres: %v", err)
+			if err := cleanupJobs(ctx); err != nil {
+				b.Fatalf("failed to cleanup: %v", err)
 			}
-			defer container.Terminate(ctx)
-			defer pool.Close()
 
 			workers := river.NewWorkers()
 			river.AddWorker(workers, &BenchmarkWorker{done: make(chan struct{}), target: int64(b.N)})
 
-			client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
+			client, err := river.NewClient(riverpgxv5.New(testPool), &river.Config{
 				Queues: map[string]river.QueueConfig{
-					river.QueueDefault: {MaxWorkers: 0},
+					river.QueueDefault: {MaxWorkers: 1}, // Minimal workers, focus on insert
 				},
 				Workers: workers,
 			})
